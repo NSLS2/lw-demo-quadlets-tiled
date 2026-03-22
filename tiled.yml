@@ -1,0 +1,121 @@
+---
+
+- name: Deploy Tiled as a systemd quadlet service
+
+  hosts: my-personal-vm.nsls2.bnl.local  # Must be RHEL >=9 with 'podman' role
+
+  vars:
+    tiled_container_user: tiled
+    tiled_container_name: tiled
+    tiled_pod_name: tiled
+    tiled_service_port: 8080
+
+    tiled_force_create: true
+    tiled_force_restart: true
+
+    tiled_image_name: "ghcr.io/nsls2/databroker-nsls2"
+    tiled_image_digest:
+      "sha256:29129d10bc17bf608b4ef08c08496b4c0dbf325c55e4a9c4ac9c0639c2d8d1f0"
+    tiled_image_ref: "{{ tiled_image_name }}@{{ tiled_image_digest }}"
+
+    tiled_quadlet_config:
+      container: |-
+        [Service]
+        TimeoutStopSec=3
+      pod: |-
+        [Unit]
+        Description=Podman pod {{ tiled_pod_name }}
+        PartOf=nftables.service
+        [Service]
+        Restart=on-failure
+        TimeoutStopSec=5
+        [Install]
+        WantedBy=default.target
+    tiled_env_vars:
+      TILED_SINGLE_USER_API_KEY: demo
+
+  tasks:
+
+    - name: Configure system for running web service
+      block:
+        - name: Create local service account
+          ansible.builtin.user:
+            name: "{{ tiled_container_user }}"
+            system: true
+            password: "!"
+
+        - name: Get service account info
+          ansible.builtin.getent:
+            database: passwd
+            key: "{{ tiled_container_user }}"
+
+        - name: Store the service user ID
+          ansible.builtin.set_fact:
+            tiled_container_uid:
+              "{{ getent_passwd[tiled_container_user][1] }}"
+
+        - name: Create state directory for local service account
+          # Needed to run systemd unit as user
+          ansible.builtin.file:
+            name: "/var/lib/user/{{ tiled_container_user }}"
+            state: directory
+            owner: "{{ tiled_container_user }}"
+            group: "{{ tiled_container_user }}"
+            mode: "0750"
+
+
+    - name: Create containerized systemd services
+      block:
+        - name: Create main container quadlet, "{{ tiled_container_name }}"
+          containers.podman.podman_container:
+            name: "{{ tiled_container_name }}"
+            image: "{{ tiled_image_ref }}"
+            command: tiled serve demo --port {{ tiled_service_port }}
+            label:
+              io.containers.autoupdate: registry
+            state: quadlet
+            quadlet_file_mode: "0644"
+            quadlet_options:
+              "{{ tiled_quadlet_config.container | split('\n') | list }}"
+            recreate: "{{ tiled_force_create | bool }}"
+            user: "{{ tiled_container_uid }}"
+            pod: "{{ tiled_pod_name }}.pod"
+            env: "{{ tiled_env_vars }}"
+            log_driver: journald
+          register: _tiled_container_quadlet
+
+        - name: Create pod quadlet, "{{ tiled_pod_name }}"
+          containers.podman.podman_pod:
+            name: "{{ tiled_pod_name }}"
+            state: quadlet
+            recreate: "{{ tiled_force_create | bool }}"
+            network: host
+            quadlet_file_mode: "0644"
+            quadlet_options: "{{ tiled_quadlet_config.pod | split('\n') | list }}"
+          register: _tiled_pod_quadlet
+
+        - name: Generate systemd unit files from quadlets
+          ansible.builtin.systemd_service:
+            daemon_reload: true
+
+        - name: Start pod service
+          ansible.builtin.service:
+            name: "{{ tiled_pod_name }}-pod.service"
+            enabled: true
+            state: started
+
+
+    - name: Restart services
+      when: >-
+        tiled_force_restart | bool or
+        _tiled_pod_quadlet.changed or
+        _tiled_container_quadlet.changed
+      block:
+        - name: Reload systemd daemon
+          ansible.builtin.systemd_service:
+            daemon_reload: true
+
+        - name: Restart pod service
+          ansible.builtin.service:
+            name: "{{ tiled_pod_name }}-pod.service"
+            state: restarted
